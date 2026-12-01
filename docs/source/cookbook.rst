@@ -448,6 +448,72 @@ The result expiration can be also set per an actor:
        return x + y
 
 
+Recording processing attempts
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+A terminal result only tells you how a message ended.  When an actor
+retries, the intermediate failures are lost unless you dig through
+worker logs.  Enabling ``store_attempts`` on the |Results| middleware
+records every processing attempt separately from the terminal result:
+
+.. code-block:: python
+
+   result_backend = RedisBackend()
+   broker.add_middleware(
+       Results(backend=result_backend, store_results=True, store_attempts=True)
+   )
+
+
+   @dramatiq.actor(store_results=True, max_retries=3)
+   def add(x, y):
+       return x + y
+
+
+   message = add.send(1, 2)
+   message.get_result(block=True)
+   message.get_attempts()
+   # [{'number': 1, 'status': 'success', 'exn': None}]
+
+Attempts are ordered by number.  Each record contains a ``status`` of
+``"success"`` or ``"failure"`` and, for failures, an ``exn`` mapping
+with a serializable summary of the exception (its type name and
+message).  If a message fails and then succeeds on retry, both
+attempts are preserved:
+
+.. code-block:: python
+
+   message.get_attempts()
+   # [
+   #   {'number': 1, 'status': 'failure',
+   #    'exn': {'type': 'RuntimeError', 'msg': 'first attempt failed'}},
+   #   {'number': 2, 'status': 'success', 'exn': None},
+   # ]
+
+Recording attempts never changes ``get_result``: the terminal result
+keeps being written to its original location, with the same
+availability and semantics, including raising |ResultMissing| while a
+message is still retrying.  Re-processing the same attempt (for
+example when an ack is lost and the message is redelivered) keeps a
+single record per attempt number.
+
+Attempt records have their own retention, independent of the terminal
+result's, through the ``attempt_ttl`` argument of |Results| (which
+defaults to ``result_ttl``) and the matching per-actor option:
+
+.. code-block:: python
+
+   Results(
+       backend=result_backend,
+       store_attempts=True,
+       result_ttl=3600*1000,    # terminal results live one hour
+       attempt_ttl=24*3600*1000,  # attempt history lives one day
+   )
+
+Attempt storage is supported by the Redis and in-memory stub result
+backends.  Other backends keep working as before and simply skip
+attempt recording (a warning is logged when ``store_attempts`` is
+enabled against one of them).
+
 .. _result-key-format:
 
 Result Key Format

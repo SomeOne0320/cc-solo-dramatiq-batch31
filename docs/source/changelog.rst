@@ -8,6 +8,19 @@ All notable changes to this project will be documented in this file.
 `Unreleased`_
 -------------
 
+Added
+^^^^^
+
+* The ``Results`` middleware and the result backends gained optional
+  per-attempt recording.  Enabling ``store_attempts`` makes every
+  processing attempt of a message (including retries) available through
+  ``Message.get_attempts`` as a numbered list of statuses with a
+  serializable exception summary for failures.  Terminal results keep
+  being written to their original location with unchanged semantics and
+  their own TTL, while attempt records get a separately configurable
+  ``attempt_ttl``.  The stub and Redis backends support this; other
+  backends keep working unchanged and simply skip attempt storage.
+
 Fixed
 ^^^^^
 

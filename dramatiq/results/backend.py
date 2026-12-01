@@ -17,6 +17,7 @@
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import time
 import typing
@@ -24,7 +25,7 @@ import typing
 from ..common import compute_backoff, q_name
 from ..encoder import Encoder
 from .errors import ResultMissing, ResultTimeout
-from .result import unwrap_result, wrap_exception, wrap_result
+from .result import unwrap_attempt, unwrap_result, wrap_attempt, wrap_exception, wrap_result
 
 #: The default timeout for blocking get operations in milliseconds.
 DEFAULT_TIMEOUT = 10000
@@ -41,6 +42,11 @@ Result = typing.Any
 #: A union representing a Result that may or may not be there.
 MResult = typing.Union[typing.Type[object], Result]
 
+#: A single attempt record, as returned by :meth:`ResultBackend.get_attempts`.
+#: ``exn`` is ``None`` for successful attempts and a ``{"type", "msg"}``
+#: mapping otherwise.
+Attempt = typing.Dict[str, typing.Any]
+
 
 class ResultBackend:
     """ABC for result backends.
@@ -56,6 +62,11 @@ class ResultBackend:
         When False (the default) the keys are MD5 hashes of the format described above,
         so the namespace is not visible in the stored keys.
     """
+
+    #: Whether this backend implements attempt storage.  Backends that
+    #: don't override this keep working exactly as before; the Results
+    #: middleware simply skips attempt recording for them.
+    supports_store_attempts: bool = False
 
     def __init__(
         self,
@@ -148,6 +159,86 @@ class ResultBackend:
         message_key = self.build_message_key(message)
         return self._store(message_key, wrap_exception(exception), ttl)
 
+    def store_attempt(self, message, status: str, *, ttl: int, exception: typing.Optional[Exception] = None) -> None:
+        """Record a single processing attempt of a message.
+
+        Attempts are stored separately from the terminal result, so
+        calling this never changes what :meth:`get_result` returns.
+        Writing the same attempt (identified by the message's current
+        ``retries`` option) more than once keeps a single record.
+
+        Parameters:
+          message(Message): The message as processed in this attempt.
+          status(str): One of the ``ATTEMPT_STATUS_*`` constants.
+          ttl(int): The maximum amount of time, in milliseconds, the
+            attempt record may be stored for.  This is independent of
+            the terminal result's TTL.
+          exception(Exception): The exception raised during the
+            attempt, if any.  Only a serializable summary of it is kept.
+
+        Raises:
+          NotImplementedError: If the backend doesn't support attempts.
+        """
+        if not self.supports_store_attempts:
+            raise NotImplementedError(
+                "%(classname)r does not support storing attempts"
+                % {
+                    "classname": type(self).__name__,
+                }
+            )
+
+        attempt_key = self.build_message_attempt_key(message)
+        attempt_number = message.options.get("retries", 0) + 1
+        return self._store_attempt(
+            attempt_key,
+            attempt_number,
+            wrap_attempt(status, exception=exception),
+            ttl,
+        )
+
+    def get_attempts(self, message) -> typing.List[Attempt]:
+        """Return the recorded attempts of a message ordered by number.
+
+        The returned list and every record in it are fresh copies, so
+        mutating them has no effect on subsequent reads.
+
+        Parameters:
+          message(Message)
+
+        Raises:
+          ResultMissing: When no attempts have been recorded.
+          NotImplementedError: If the backend doesn't support attempts.
+
+        Returns:
+          list[dict]: Attempt records with ``number``, ``status`` and
+          ``exn`` keys, ordered by attempt number.
+        """
+        if not self.supports_store_attempts:
+            raise NotImplementedError(
+                "%(classname)r does not support storing attempts"
+                % {
+                    "classname": type(self).__name__,
+                }
+            )
+
+        attempt_key = self.build_message_attempt_key(message)
+        records = self._get_attempts(attempt_key)
+        if records is Missing:
+            raise ResultMissing(message)
+
+        # The Missing sentinel is a singleton, but mypy can't narrow
+        # its generated type out of the declared MResult union.
+        records = typing.cast(typing.List[tuple[int, typing.Any]], records)
+        return copy.deepcopy(
+            [
+                {
+                    "number": number,
+                    **unwrap_attempt(record),
+                }
+                for number, record in records
+            ]
+        )
+
     def build_message_key(self, message) -> str:
         """Given a message, return its globally-unique key.
 
@@ -168,6 +259,20 @@ class ResultBackend:
         else:
             return hashlib.md5(message_key.encode("utf-8")).hexdigest()
 
+    def build_message_attempt_key(self, message) -> str:
+        """Given a message, return the key under which its attempts are
+        stored.  The key is derived from the terminal-result key so it
+        can never collide with another message's data, but stays
+        distinct from the terminal result itself.
+
+        Parameters:
+          message(Message)
+
+        Returns:
+          str
+        """
+        return "%s:attempts" % self.build_message_key(message)
+
     def _get(self, message_key: str) -> MResult:  # pragma: no cover
         """Get a result from the backend.  Subclasses may implement
         this method if they want to use the default, polling,
@@ -187,6 +292,32 @@ class ResultBackend:
         """
         raise NotImplementedError(
             "%(classname)r does not implement _store()"
+            % {
+                "classname": type(self).__name__,
+            }
+        )
+
+    def _get_attempts(self, attempt_key: str) -> typing.Union[typing.Type[object], typing.List[tuple[int, typing.Any]]]:
+        """Return the stored attempts as a list of
+        ``(attempt_number, serialized_record)`` tuples ordered by
+        attempt number, or :data:`Missing` when none are stored (yet)
+        or they've all expired.  Subclasses with
+        ``supports_store_attempts = True`` must implement this.
+        """
+        raise NotImplementedError(  # pragma: no cover
+            "%(classname)r does not implement _get_attempts()"
+            % {
+                "classname": type(self).__name__,
+            }
+        )
+
+    def _store_attempt(self, attempt_key: str, attempt_number: int, record: typing.Any, ttl: int) -> None:
+        """Store a single serialized attempt record, replacing any
+        previous record with the same ``attempt_number``.  Subclasses
+        with ``supports_store_attempts = True`` must implement this.
+        """
+        raise NotImplementedError(  # pragma: no cover
+            "%(classname)r does not implement _store_attempt()"
             % {
                 "classname": type(self).__name__,
             }

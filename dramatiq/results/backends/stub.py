@@ -18,7 +18,7 @@
 from __future__ import annotations
 
 import time
-from typing import Optional
+from typing import Any, Optional
 
 from ..backend import Missing, ResultBackend
 
@@ -37,7 +37,10 @@ class StubBackend(ResultBackend):
         so the namespace is not visible in the stored keys.
     """
 
+    supports_store_attempts = True
+
     results: dict[str, tuple[Optional[str], Optional[float]]] = {}
+    attempts: dict[str, tuple[dict[int, Any], Optional[float]]] = {}
 
     def _get(self, message_key):
         data, expiration = self.results.get(message_key, (None, None))
@@ -49,3 +52,21 @@ class StubBackend(ResultBackend):
         result_data = self.encoder.encode(result)
         expiration = time.monotonic() + int(ttl / 1000)
         self.results[message_key] = (result_data, expiration)
+
+    def _get_attempts(self, attempt_key):
+        stored, expiration = self.attempts.get(attempt_key, ({}, None))
+        if expiration is None or time.monotonic() >= expiration:
+            return Missing
+        return sorted(stored.items())
+
+    def _store_attempt(self, attempt_key, attempt_number, record, ttl):
+        stored, expiration = self.attempts.get(attempt_key, ({}, None))
+        if expiration is None or time.monotonic() >= expiration:
+            stored = {}
+
+        # Round-trip the record through the encoder so that in-memory
+        # storage behaves like the network backends and only
+        # serializable data can ever be read back.
+        stored[attempt_number] = self.encoder.decode(self.encoder.encode(record))
+        expiration = time.monotonic() + int(ttl / 1000)
+        self.attempts[attempt_key] = (stored, expiration)

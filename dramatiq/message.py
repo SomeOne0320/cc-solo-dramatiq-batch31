@@ -166,6 +166,40 @@ class Message(Generic[R]):
 
         return backend.get_result(self, block=block, timeout=timeout)
 
+    def get_attempts(self, *, backend: Optional[ResultBackend] = None) -> list[dict[str, Any]]:
+        """Get the recorded processing attempts of this message.
+
+        Attempts are ordered by number and each one contains ``status``
+        (``"success"`` or ``"failure"``) and, for failed attempts, an
+        ``exn`` mapping with the serializable exception summary.  This
+        reads independently of the terminal result, so it can be used
+        to inspect retries even while the message is still being
+        processed and has no result yet.
+
+        Warning:
+          If you use multiple result backends or brokers you should
+          always pass the backend parameter.  This method is only able
+          to infer the result backend off of the default broker.
+
+        Parameters:
+          backend(ResultBackend): The result backend to use.  If
+            omitted, this method will try to find and use the result
+            backend on the default broker instance.
+
+        Raises:
+          RuntimeError: If there is no result backend on the default
+            broker.
+          ResultMissing: When no attempts have been recorded yet.
+
+        Returns:
+          list[dict]: The attempt records, ordered by attempt number.
+        """
+        if backend is None:
+            broker = get_broker()
+            backend = broker.get_results_backend()
+
+        return backend.get_attempts(self)
+
     def __str__(self) -> str:
         params = ", ".join(repr(arg) for arg in self.args)
         if self.kwargs:

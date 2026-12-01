@@ -8,7 +8,15 @@ import pytest
 import dramatiq
 from dramatiq.message import Message
 from dramatiq.middleware import Middleware, SkipMessage
-from dramatiq.results import ResultFailure, ResultMissing, Results, ResultTimeout
+from dramatiq.results import (
+    ATTEMPT_STATUS_FAILURE,
+    ATTEMPT_STATUS_SUCCESS,
+    ResultBackend,
+    ResultFailure,
+    ResultMissing,
+    Results,
+    ResultTimeout,
+)
 from dramatiq.results.backends import StubBackend
 
 
@@ -432,3 +440,296 @@ def test_custom_skipped_messages_with_no_fail_stores_none(stub_broker, stub_work
 
     # Then the result should still be None.
     assert result_backend.get_result(sent_message) is None
+
+
+@pytest.fixture
+def attempt_backends(redis_result_backend):
+    # memcached doesn't support attempts, so only the stub and redis
+    # backends are exercised here.
+    return {"stub": StubBackend(), "redis": redis_result_backend}
+
+
+@pytest.fixture(params=["stub", "redis"])
+def attempt_backend(request, attempt_backends):
+    return attempt_backends[request.param]
+
+
+def test_attempts_record_failure_then_success_in_retry_order(stub_broker, stub_worker, attempt_backend):
+    # Given a backend that stores attempts
+    # And a broker with the results middleware and attempts enabled
+    stub_broker.add_middleware(Results(backend=attempt_backend, store_attempts=True))
+
+    # And an actor that fails the first time and succeeds on retry
+    attempts = []
+
+    @dramatiq.actor(store_results=True, max_retries=1, min_backoff=100, max_backoff=500)
+    def do_work():
+        attempts.append(1)
+        if len(attempts) == 1:
+            raise RuntimeError("first attempt failed")
+        return 42
+
+    # When I send that actor a message and wait for processing
+    message = do_work.send()
+    stub_broker.join(do_work.queue_name, fail_fast=False)
+    stub_worker.join()
+
+    # Then the terminal result is still the success value at its usual location
+    assert message.get_result(backend=attempt_backend, block=True) == 42
+
+    # And the attempts read back are ordered by number with the failure first
+    records = message.get_attempts(backend=attempt_backend)
+    assert [record["number"] for record in records] == [1, 2]
+    assert records[0] == {
+        "number": 1,
+        "status": ATTEMPT_STATUS_FAILURE,
+        "exn": {"type": "RuntimeError", "msg": "first attempt failed"},
+    }
+    assert records[1] == {"number": 2, "status": ATTEMPT_STATUS_SUCCESS, "exn": None}
+
+
+def test_attempts_record_repeated_failures_until_retries_run_out(stub_broker, stub_worker, attempt_backend):
+    # Given a backend that stores attempts
+    stub_broker.add_middleware(Results(backend=attempt_backend, store_attempts=True))
+
+    # And an actor that always fails
+    @dramatiq.actor(store_results=True, max_retries=2, min_backoff=100, max_backoff=500)
+    def do_work():
+        raise RuntimeError("always failing")
+
+    # When I send that actor a message and wait for processing
+    message = do_work.send()
+    stub_broker.join(do_work.queue_name, fail_fast=False)
+    stub_worker.join()
+
+    # Then get_result still raises the terminal failure, as before
+    with pytest.raises(ResultFailure) as exc_info:
+        message.get_result(backend=attempt_backend, block=True)
+    assert exc_info.value.orig_exc_type == "RuntimeError"
+
+    # And every attempt was recorded in order
+    records = message.get_attempts(backend=attempt_backend)
+    assert [record["number"] for record in records] == [1, 2, 3]
+    assert all(record["status"] == ATTEMPT_STATUS_FAILURE for record in records)
+    assert all(record["exn"] == {"type": "RuntimeError", "msg": "always failing"} for record in records)
+
+
+def test_attempts_are_not_recorded_when_disabled(stub_broker, stub_worker, attempt_backend):
+    # Given a broker with the results middleware but attempts disabled
+    stub_broker.add_middleware(Results(backend=attempt_backend, store_results=True))
+
+    @dramatiq.actor(max_retries=1, min_backoff=100, max_backoff=500)
+    def do_work():
+        return 42
+
+    # When I send that actor a message and wait for processing
+    message = do_work.send()
+    stub_broker.join(do_work.queue_name, fail_fast=False)
+    stub_worker.join()
+
+    # Then the result is available as usual
+    assert message.get_result(backend=attempt_backend, block=True) == 42
+
+    # But no attempts were recorded
+    with pytest.raises(ResultMissing):
+        message.get_attempts(backend=attempt_backend)
+
+
+def test_first_failure_does_not_change_get_result_semantics(stub_broker, stub_worker, attempt_backend):
+    # Given attempts are enabled without storing terminal results
+    stub_broker.add_middleware(Results(backend=attempt_backend, store_attempts=True))
+
+    @dramatiq.actor(store_results=False, max_retries=0, min_backoff=100, max_backoff=500)
+    def do_work():
+        raise RuntimeError("boom")
+
+    # When the single attempt fails
+    message = do_work.send()
+    stub_broker.join(do_work.queue_name, fail_fast=False)
+    stub_worker.join()
+
+    # Then get_result still reports the result as missing, rather than
+    # surfacing the failure just because attempt recording is on
+    with pytest.raises(ResultMissing):
+        message.get_result(backend=attempt_backend)
+
+    # While the failure attempt itself is fully recorded
+    records = message.get_attempts(backend=attempt_backend)
+    assert len(records) == 1
+    assert records[0]["status"] == ATTEMPT_STATUS_FAILURE
+    assert records[0]["exn"] == {"type": "RuntimeError", "msg": "boom"}
+
+
+def test_writing_the_same_attempt_twice_keeps_a_single_record(attempt_backend):
+    # Given a message
+    message = Message(
+        queue_name="default",
+        actor_name="do_work",
+        args=(),
+        kwargs={},
+        options={"retries": 0},
+    )
+
+    # When the same attempt (same retries counter) is stored twice
+    attempt_backend.store_attempt(message, ATTEMPT_STATUS_FAILURE, ttl=60000, exception=RuntimeError("boom"))
+    attempt_backend.store_attempt(message, ATTEMPT_STATUS_FAILURE, ttl=60000, exception=RuntimeError("boom"))
+
+    # Then only one record exists
+    records = attempt_backend.get_attempts(message)
+    assert len(records) == 1
+    assert records[0]["number"] == 1
+
+    # And a later retry is recorded as a separate attempt
+    message.options["retries"] = 1
+    attempt_backend.store_attempt(message, ATTEMPT_STATUS_SUCCESS, ttl=60000)
+    records = attempt_backend.get_attempts(message)
+    assert [record["number"] for record in records] == [1, 2]
+    assert records[1]["status"] == ATTEMPT_STATUS_SUCCESS
+
+
+def test_attempt_records_are_copies_and_cannot_pollute_later_reads(attempt_backend):
+    # Given a message with a recorded failure and a success
+    message = Message(
+        queue_name="default",
+        actor_name="do_work",
+        args=(),
+        kwargs={},
+        options={"retries": 0},
+    )
+    attempt_backend.store_attempt(message, ATTEMPT_STATUS_FAILURE, ttl=60000, exception=RuntimeError("boom"))
+    message.options["retries"] = 1
+    attempt_backend.store_attempt(message, ATTEMPT_STATUS_SUCCESS, ttl=60000)
+
+    # When I read the attempts and mutate the returned structures
+    records = attempt_backend.get_attempts(message)
+    records.clear()
+    records.append({"number": 99, "status": "tampered", "exn": {"type": "x", "msg": "y"}})
+
+    # Then reading again returns the pristine, untouched records
+    fresh = attempt_backend.get_attempts(message)
+    assert [record["number"] for record in fresh] == [1, 2]
+    assert fresh[0]["exn"] == {"type": "RuntimeError", "msg": "boom"}
+    assert fresh[1]["exn"] is None
+
+
+def test_attempt_and_result_ttls_are_configured_independently(attempt_backend):
+    # Given a message
+    message = Message(
+        queue_name="default",
+        actor_name="do_work",
+        args=(),
+        kwargs={},
+        options={"retries": 0},
+    )
+
+    # When I store a terminal result and an attempt with different TTLs
+    attempt_backend.store_result(message, 42, ttl=60000)
+    attempt_backend.store_attempt(message, ATTEMPT_STATUS_SUCCESS, ttl=120000)
+
+    result_key = attempt_backend.build_message_key(message)
+    attempt_key = attempt_backend.build_message_attempt_key(message)
+    client = attempt_backend.client if hasattr(attempt_backend, "client") else None
+
+    if client is not None:
+        # Redis: both keys carry their own millisecond TTLs
+        result_ttl = client.pttl(result_key)
+        attempt_ttl = client.pttl(attempt_key)
+        assert 0 < result_ttl <= 60000
+        assert 60000 < attempt_ttl <= 120000
+    else:
+        # Stub: the stored expirations reflect their own TTLs
+        _, result_expiration = attempt_backend.results[result_key]
+        _, attempt_expiration = attempt_backend.attempts[attempt_key]
+        assert attempt_expiration - result_expiration == pytest.approx(60, abs=1)
+
+
+def test_message_get_attempts_uses_inferred_backend(stub_broker, stub_worker, attempt_backend):
+    # Given a broker with attempts enabled on the default broker
+    stub_broker.add_middleware(Results(backend=attempt_backend, store_attempts=True))
+
+    @dramatiq.actor
+    def do_work():
+        return None
+
+    # When I send a message and wait for it
+    message = do_work.send()
+    stub_broker.join(do_work.queue_name)
+    stub_worker.join()
+
+    # Then I can read attempts without passing the backend explicitly
+    records = message.get_attempts()
+    assert records == [{"number": 1, "status": ATTEMPT_STATUS_SUCCESS, "exn": None}]
+
+
+def test_attempt_ttl_option_can_be_set_per_actor(stub_broker, stub_worker, attempt_backend):
+    # Given a middleware with a default attempt TTL
+    stub_broker.add_middleware(Results(backend=attempt_backend, store_attempts=True, attempt_ttl=60000))
+
+    # And an actor overriding it
+    @dramatiq.actor(attempt_ttl=180000)
+    def do_work():
+        return None
+
+    # When the message is processed
+    message = do_work.send()
+    stub_broker.join(do_work.queue_name)
+    stub_worker.join()
+
+    # Then the attempt was stored with the actor-level TTL
+    attempt_key = attempt_backend.build_message_attempt_key(message)
+    client = attempt_backend.client if hasattr(attempt_backend, "client") else None
+    if client is not None:
+        assert 60000 < client.pttl(attempt_key) <= 180000
+    else:
+        _, expiration = attempt_backend.attempts[attempt_key]
+        assert expiration > time.monotonic()
+
+
+class UnsupportedBackend(ResultBackend):
+    """A result backend that deliberately doesn't implement attempts."""
+
+
+def test_unsupported_backends_reject_attempt_storage_and_keep_working():
+    # Given a backend that doesn't support attempts
+    backend = UnsupportedBackend()
+    assert backend.supports_store_attempts is False
+
+    message = Message(
+        queue_name="default",
+        actor_name="do_work",
+        args=(),
+        kwargs={},
+        options={"retries": 0},
+    )
+
+    # Then storing and reading attempts raises NotImplementedError
+    with pytest.raises(NotImplementedError):
+        backend.store_attempt(message, ATTEMPT_STATUS_SUCCESS, ttl=60000)
+    with pytest.raises(NotImplementedError):
+        backend.get_attempts(message)
+
+    # But terminal results keep using the usual path
+    assert callable(backend.store_result)
+
+
+def test_middleware_warns_when_backend_does_not_support_attempts(stub_broker, stub_worker):
+    # Given a backend that doesn't support attempts
+    backend = UnsupportedBackend()
+    stub_broker.add_middleware(Results(backend=backend, store_attempts=True))
+
+    @dramatiq.actor
+    def do_work():
+        return None
+
+    # When the actor runs with attempts enabled
+    with patch("logging.Logger.warning") as warning_mock:
+        do_work.send()
+        stub_broker.join(do_work.queue_name)
+        stub_worker.join()
+
+        # Then a warning is emitted and no attempt data is written
+        messages = [args[0] for _, args, _ in warning_mock.mock_calls]
+        assert any("does not support it" in msg for msg in messages)
+
+    with pytest.raises(NotImplementedError):
+        do_work.message().get_attempts(backend=backend)

@@ -20,8 +20,11 @@ from __future__ import annotations
 from .backend import Missing, ResultBackend
 from .errors import ResultError, ResultFailure, ResultMissing, ResultTimeout
 from .middleware import Results
+from .result import ATTEMPT_STATUS_FAILURE, ATTEMPT_STATUS_SUCCESS
 
 __all__ = [
+    "ATTEMPT_STATUS_FAILURE",
+    "ATTEMPT_STATUS_SUCCESS",
     "Missing",
     "ResultBackend",
     "ResultError",

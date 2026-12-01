@@ -17,12 +17,24 @@
 
 from __future__ import annotations
 
+from ..errors import DecodeError
 from .errors import ResultFailure
 
 # We need to deal with backwards-compatibility here in case the user
 # is migrating between dramatiq versions so the canary is used to
 # detect exception results.
 _CANARY = "dramatiq.results.Result"
+
+#: Canary used to mark a serialized attempt record.  Keeping this
+#: separate from the result canary means attempt keys can never be
+#: confused with terminal result keys even if they ever collide.
+_ATTEMPT_CANARY = "dramatiq.results.Attempt"
+
+#: The status recorded for an attempt whose actor ran without raising.
+ATTEMPT_STATUS_SUCCESS = "success"
+
+#: The status recorded for an attempt whose actor raised an exception.
+ATTEMPT_STATUS_FAILURE = "failure"
 
 
 def wrap_result(res):
@@ -47,3 +59,48 @@ def unwrap_result(res):
         message = "actor raised %s: %s" % (res["exn"]["type"], res["exn"]["msg"])
         raise ResultFailure(message, res["exn"]["type"], res["exn"]["msg"])
     return res
+
+
+def wrap_attempt(status, *, exception=None):
+    """Serialize a single attempt into a backend-storable record.
+
+    Only a serializable summary (type name and message) of the
+    exception is ever recorded; the exception itself is not.
+
+    Parameters:
+      status(str): One of :data:`ATTEMPT_STATUS_SUCCESS` or
+        :data:`ATTEMPT_STATUS_FAILURE`.
+      exception(Exception): The exception raised by the attempt, if
+        any.  Only its type name and string representation are kept.
+
+    Returns:
+      dict: The serialized attempt record.
+    """
+    exn = None
+    if exception is not None:
+        exn = {
+            "type": type(exception).__name__,
+            "msg": str(exception),
+        }
+    return {
+        "__t": _ATTEMPT_CANARY,
+        "status": status,
+        "exn": exn,
+    }
+
+
+def unwrap_attempt(record):
+    """Deserialize a single attempt record.
+
+    Raises:
+      DecodeError: If the data is not a valid attempt record.
+
+    Returns:
+      dict: A fresh mapping with ``status`` and ``exn`` keys.
+    """
+    if not isinstance(record, dict) or record.get("__t") != _ATTEMPT_CANARY:
+        raise DecodeError("failed to decode attempt record", record, None)
+    return {
+        "status": record["status"],
+        "exn": dict(record["exn"]) if record.get("exn") is not None else None,
+    }

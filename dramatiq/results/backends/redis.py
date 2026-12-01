@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import redis
 
-from ..backend import DEFAULT_TIMEOUT, ResultBackend, ResultMissing, ResultTimeout
+from ..backend import DEFAULT_TIMEOUT, Missing, ResultBackend, ResultMissing, ResultTimeout
 
 
 class RedisBackend(ResultBackend):
@@ -44,6 +44,8 @@ class RedisBackend(ResultBackend):
 
     .. _redis: https://redis.io
     """
+
+    supports_store_attempts = True
 
     def __init__(
         self,
@@ -107,4 +109,26 @@ class RedisBackend(ResultBackend):
             pipe.delete(message_key)
             pipe.lpush(message_key, self.encoder.encode(result))
             pipe.pexpire(message_key, ttl)
+            pipe.execute()
+
+    def _get_attempts(self, attempt_key):
+        # Attempts live in a hash whose fields are attempt numbers.
+        # HGETALL is atomic, so a concurrent writer can never expose a
+        # half-written record.
+        raw_attempts = self.client.hgetall(attempt_key)
+        if not raw_attempts:
+            return Missing
+
+        return [
+            (int(attempt_number), self.encoder.decode(record))
+            for attempt_number, record in sorted(raw_attempts.items(), key=lambda item: int(item[0]))
+        ]
+
+    def _store_attempt(self, attempt_key, attempt_number, record, ttl):
+        # HSET makes re-writing the same attempt number idempotent and
+        # the pexpire gives attempts a TTL independent of the terminal
+        # result's.  Both commands run in one pipeline round-trip.
+        with self.client.pipeline() as pipe:
+            pipe.hset(attempt_key, str(attempt_number), self.encoder.encode(record))
+            pipe.pexpire(attempt_key, ttl)
             pipe.execute()

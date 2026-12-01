@@ -7,7 +7,7 @@ to test that Dramatiq's types can be "consumed" by user code without type errors
 
 from __future__ import annotations
 
-from typing import ParamSpec, TypeVar, assert_type
+from typing import Any, ParamSpec, TypeVar, assert_type
 
 import dramatiq
 
@@ -109,3 +109,17 @@ def _calling_actors_type_check() -> None:
     assert_type(async_actor_no_options(ArgType()), ReturnType)
     assert_type(async_actor_with_options(ArgType()), ReturnType)
     assert_type(async_actor_with_custom_actor_class(ArgType()), ReturnType)
+
+
+# # # Tests for result attempt storage # # #
+
+
+def _attempts_type_check() -> None:
+    from dramatiq.results import Results
+    from dramatiq.results.backends import StubBackend
+
+    backend = StubBackend()
+    Results(backend=backend, store_results=True, store_attempts=True, result_ttl=1000, attempt_ttl=2000)
+
+    message = actor.message(ArgType())
+    assert_type(message.get_attempts(backend=backend), list[dict[str, Any]])
