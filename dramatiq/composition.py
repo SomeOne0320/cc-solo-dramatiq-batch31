@@ -60,6 +60,62 @@ class pipeline:
         """Returns the length of the pipeline."""
         return len(self.messages)
 
+    def add_failure_callback(self, callback):
+        """Register a callback to be run when a message in this
+        pipeline fails permanently.
+
+        The callback only runs when a step fails for good -- either
+        because its retries have been exhausted or because it raised an
+        exception that isn't retryable.  Successful steps, and steps
+        that are going to be retried, do not trigger it.  Once a step
+        fails permanently, the rest of the pipeline isn't run.
+
+        The callback message is enqueued with two extra positional
+        arguments: the failed message, as a dict, and a dict describing
+        the failure with the form ``{"type": ..., "message": ...}``.
+        The failed message's identifier is available as
+        ``message_data["message_id"]``.
+
+        Callbacks registered on a pipeline are preserved when that
+        pipeline is nested in, or composed with, other pipelines.  They
+        never affect messages that aren't part of the pipeline, such as
+        messages sent to the same actors directly.
+
+        Note:
+          The callback is enqueued on the broker, so it benefits from
+          the same delivery guarantees as any other message.  This
+          means that, like the messages in the pipeline themselves, a
+          failure callback may be delivered more than once.
+
+        Parameters:
+          callback(Message): The message to enqueue when the pipeline
+            fails.  An :class:`Actor<dramatiq.Actor>` or an actor name
+            may also be given, in which case a message with no
+            arguments is built for it.
+
+        Returns:
+          pipeline: Itself.
+        """
+        # These imports happen at runtime to avoid a cyclic dependency
+        # from broker -> pipelines -> messages -> broker.
+        from .actor import Actor
+        from .message import Message
+
+        if isinstance(callback, Actor):
+            callback = callback.message()
+        elif isinstance(callback, str):
+            callback = self.broker.get_actor(callback).message()
+        elif not isinstance(callback, Message):
+            raise TypeError("callback must be a Message, an Actor or an actor name")
+
+        callback_data = callback.asdict()
+        for message in self.messages:
+            callbacks = list(message.options.get("pipe_failure_callbacks") or ())
+            callbacks.append(callback_data)
+            message.options["pipe_failure_callbacks"] = callbacks
+
+        return self
+
     def __or__(self, other):
         """Returns a new pipeline with "other" added to the end."""
         return type(self)(self.messages + [other])

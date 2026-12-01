@@ -8,6 +8,19 @@ All notable changes to this project will be documented in this file.
 `Unreleased`_
 -------------
 
+Added
+^^^^^
+
+* Pipelines can now be given a failure callback via
+  :meth:`pipeline.add_failure_callback<dramatiq.pipeline.add_failure_callback>`.
+  The callback is enqueued once a step fails permanently -- because its
+  retries were exhausted or because it raised an exception that isn't
+  retryable -- and receives the failed message and a description of the
+  error.  Failures that are going to be retried, and successful steps, do
+  not trigger it.  Callbacks are preserved when pipelines are nested or
+  combined, and never affect actors that are sent messages outside of the
+  pipeline.
+
 Fixed
 ^^^^^
 

@@ -144,6 +144,32 @@ call |pipeline_get_results|::
   for res in pipe.get_results(block=True):
       ...
 
+Pipelines can also be given a failure callback.  It runs once, when a
+step in the pipeline fails for good -- that is, when it has exhausted
+its retries or raised an exception that isn't retryable.  Failures that
+are going to be retried, and steps that succeed, don't trigger it, and
+the rest of the pipeline is abandoned once a step fails::
+
+  @dramatiq.actor
+  def handle_pipeline_failure(message_data, error_data):
+      log.error(
+          "Pipeline step %s (%s) failed: %s",
+          message_data["actor_name"],
+          message_data["message_id"],
+          error_data["message"],
+      )
+
+  pipe = get_uri_contents.message(uri) | count_words.message(uri)
+  pipe.add_failure_callback(handle_pipeline_failure.message())
+  pipe.run()
+
+The callback is called with the failed message, as a dict, and a dict
+describing the error.  Callbacks only apply to messages that are part of
+the pipeline; sending the same actors messages directly won't trigger
+them.  They're also preserved when pipelines are nested or combined.  As
+with every other message, the callback has at-least-once delivery, so it
+may run more than once in rare cases.
+
 Asyncio Actors
 --------------
 
