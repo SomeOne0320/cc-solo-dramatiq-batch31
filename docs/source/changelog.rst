@@ -8,6 +8,25 @@ All notable changes to this project will be documented in this file.
 `Unreleased`_
 -------------
 
+Added
+^^^^^
+
+* A |Deadline| middleware (enabled by default) that skips messages
+  whose absolute ``deadline`` -- a UNIX timestamp in milliseconds --
+  has passed before they are executed.  Unlike the relative
+  ``max_age``, the deadline is carried unchanged through retries,
+  delays and pipeline steps, so an expired message is neither executed
+  nor allowed to schedule its downstream work.  ``pipeline.run`` now
+  accepts a ``deadline`` argument that applies the same deadline to
+  every message in the chain while keeping each message's own earlier
+  deadline.  Expired messages follow the existing terminal-failure
+  convention (failed, skipped and dead-lettered), messages already
+  running still finish normally, and messages without a deadline keep
+  working exactly as before.
+* ``dramatiq.common.set_clock`` and ``reset_clock`` for replacing the
+  wall clock used by ``current_millis``, which makes age-limit,
+  deadline and delay behaviour deterministic in tests.
+
 Fixed
 ^^^^^
 

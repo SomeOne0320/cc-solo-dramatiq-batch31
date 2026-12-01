@@ -106,7 +106,7 @@ class pipeline:
 
         return count
 
-    def run(self, *, delay=None):
+    def run(self, *, delay=None, deadline=None):
         """Run this pipeline.
 
         Parameters:
@@ -114,13 +114,37 @@ class pipeline:
             pipeline should be delayed by. If both pipeline's delay and
             first message's delay are provided, the bigger value will be
             used.
+          deadline(int): An optional absolute UNIX timestamp in
+            milliseconds after which none of the messages in the
+            pipeline may execute anymore.  It is applied to every
+            message in the chain and carried along through retries,
+            delays and pipeline steps.  If a message already carries an
+            earlier (smaller) deadline, that one wins.
 
         Returns:
           pipeline: Itself.
         """
+        if deadline is not None:
+            self._apply_deadline(deadline)
+
         delay = max(delay or 0, self.messages[0].options.get("delay") or 0) or None
         self.broker.enqueue(self.messages[0], delay=delay)
         return self
+
+    def _apply_deadline(self, deadline):
+        """Set ``deadline`` on every message in the pipeline.
+
+        Each message keeps its own earlier deadline and the embedded
+        ``pipe_target`` dictionaries are rebuilt so that downstream
+        messages carry the effective deadline as well.
+        """
+        for message in self.messages:
+            existing = message.options.get("deadline")
+            if existing is None or deadline < existing:
+                message.options["deadline"] = deadline
+
+        for message, next_message in zip(self.messages, self.messages[1:]):
+            message.options["pipe_target"] = next_message.asdict()
 
     def get_result(self, *, block=False, timeout=None):
         """Get the result of this pipeline.

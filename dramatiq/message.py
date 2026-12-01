@@ -18,12 +18,12 @@
 from __future__ import annotations
 
 import dataclasses
-import time
 import uuid
 from datetime import datetime, timezone
 from typing import Any, Generic, Optional, TypeVar
 
 from .broker import get_broker
+from .common import current_millis
 from .composition import pipeline
 from .encoder import Encoder, JSONEncoder
 from .errors import DecodeError
@@ -81,7 +81,7 @@ class Message(Generic[R]):
     kwargs: dict[str, Any]
     options: dict[str, Any]
     message_id: str = dataclasses.field(default_factory=generate_unique_id)
-    message_timestamp: int = dataclasses.field(default_factory=lambda: int(time.time() * 1000))
+    message_timestamp: int = dataclasses.field(default_factory=current_millis)
 
     def __post_init__(self):
         # For backwards-compatibility, enforce that `args' is a tuple.

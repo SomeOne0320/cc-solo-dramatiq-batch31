@@ -48,6 +48,7 @@ def actor_no_options(arg: ArgType) -> ReturnType:
     priority=2,
     broker=broker,
     max_age=1,
+    deadline=1_000_000_000_000,
 )
 def actor_with_options(arg: ArgType) -> ReturnType:
     return ReturnType()

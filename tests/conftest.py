@@ -60,6 +60,44 @@ def stub_broker():
     broker.close()
 
 
+class FakeClock:
+    """A controllable replacement for dramatiq's wall clock.
+
+    Every time-based decision in dramatiq (message timestamps, age
+    limits, deadlines, delayed-message ETAs) goes through
+    ``dramatiq.common.current_millis``, so swapping the clock there
+    makes expiry behaviour fully deterministic.
+    """
+
+    def __init__(self, start: float = 1_000_000.0):
+        self._now = start
+
+    def __call__(self) -> float:
+        return self._now
+
+    @property
+    def now_millis(self) -> int:
+        return int(self._now * 1000)
+
+    def advance(self, milliseconds: int) -> int:
+        """Move the clock forward by ``milliseconds`` and return the new time in ms."""
+        self._now += milliseconds / 1000
+        return self.now_millis
+
+
+@pytest.fixture()
+def fake_clock():
+    """Install a controllable clock for the duration of the test."""
+    from dramatiq.common import reset_clock, set_clock
+
+    clock = FakeClock()
+    set_clock(clock)
+    try:
+        yield clock
+    finally:
+        reset_clock()
+
+
 @pytest.fixture()
 def rabbitmq_broker():
     broker = RabbitmqBroker(

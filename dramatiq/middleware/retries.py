@@ -17,11 +17,10 @@
 
 from __future__ import annotations
 
-import time
 import traceback
 from typing import Callable, Optional
 
-from ..common import compute_backoff
+from ..common import compute_backoff, current_millis
 from ..errors import Retry
 from ..logging import get_logger
 from .middleware import Middleware
@@ -109,7 +108,7 @@ class Retries(Middleware):
 
         message.options["retries"] += 1
         message.options["traceback"] = traceback.format_exc(limit=30)
-        message.options["requeue_timestamp"] = int(time.time() * 1000)
+        message.options["requeue_timestamp"] = current_millis()
 
         max_retries = message.options.get("max_retries", actor.options.get("max_retries", self.max_retries))
         retry_when = actor.options.get("retry_when", self.retry_when)

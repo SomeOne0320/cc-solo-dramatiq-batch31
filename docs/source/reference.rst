@@ -93,6 +93,7 @@ Default Middleware
 The following middleware classes are all enabled by default, with their default settings.
 
 .. autoclass:: dramatiq.middleware.AgeLimit
+.. autoclass:: dramatiq.middleware.Deadline
 .. autoclass:: dramatiq.middleware.Callbacks
 .. autoclass:: dramatiq.middleware.Pipelines
 .. autoclass:: dramatiq.middleware.Retries

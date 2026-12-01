@@ -261,14 +261,61 @@ messages (given in milliseconds) on a per-actor basis::
   def count_words(url):
       ...
 
+Message Deadlines
+-----------------
+
+An age limit is relative: each message's age is measured from its own
+``message_timestamp``, so a message produced by a later pipeline step
+or by a retry looks "fresh" even though the work it belongs to has
+already lost its value.  When an entire workflow shares a single point
+in time after which it must not run anymore -- such as the delivery
+cutoff of a quote -- assign it an absolute ``deadline`` instead.  A
+deadline is a UNIX timestamp in milliseconds::
+
+  from dramatiq.common import current_millis
+
+  @dramatiq.actor
+  def count_words(url):
+      ...
+
+  count_words.send_with_options(deadline=current_millis() + 60_000)
+
+Deadlines are carried unchanged through retries, delays and pipeline
+steps, so every message in a chain is checked against the same point
+in time.  Pipelines expose a ``deadline`` parameter on ``run`` that
+applies the deadline to every message in the chain at once::
+
+  (count_words.message(url) | store_result.message()).run(
+      deadline=current_millis() + 60_000,
+  )
+
+If a message already carries its own earlier deadline, that earlier
+value always wins, both when the pipeline deadline is applied and when
+the message is checked.  The same rule applies to actor-level
+deadlines: the earliest of the actor option and the message option is
+used.
+
+Whenever a worker is about to execute a message whose deadline has
+passed, it marks the message as failed, skips it without calling the
+actor and moves it to the dead letter queue -- exactly like an
+age-limited message.  Because the message is skipped, its pipeline
+target and any other downstream work are never scheduled.  A message
+that has already started executing is never interrupted; it finishes
+normally, while any steps scheduled afterwards are still checked
+against the deadline.
+
+Messages without a deadline are unaffected and relative age limits
+keep working alongside deadlines; whichever condition trips first
+skips the message.
+
 Dead Letters
 ^^^^^^^^^^^^
 
-Once a message has exceeded its retry or age limits, it gets moved to
-the dead letter queue where it's kept for up to 7 days and then
-automatically dropped from the message broker.  From here, you can
-manually inspect the message and decide whether or not it should be
-put back on the queue.
+Once a message has exceeded its retry, age or deadline limits, it gets
+moved to the dead letter queue where it's kept for up to 7 days and
+then automatically dropped from the message broker.  From here, you
+can manually inspect the message and decide whether or not it should
+be put back on the queue.
 
 .. _message-time-limits:
 

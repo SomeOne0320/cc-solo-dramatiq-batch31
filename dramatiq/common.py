@@ -21,8 +21,7 @@ import threading
 from os import getenv
 from queue import Empty
 from random import uniform
-from time import time
-from typing import Union
+from typing import Callable, Union
 
 from .errors import QueueJoinTimeout
 
@@ -72,9 +71,45 @@ def compute_backoff(
     return attempts + 1, backoff
 
 
+def _system_clock() -> float:
+    """The default wall clock, returning UNIX time in seconds."""
+    from time import time
+
+    return time()
+
+
+#: The clock used by :func:`current_millis`.  It returns the current
+#: UNIX time in seconds and may be replaced with a controllable clock
+#: (e.g. in tests) via :func:`set_clock`.  Reads and writes are guarded
+#: by a lock so that clock switches are safe across worker threads.
+_clock: Callable[[], float] = _system_clock
+_clock_lock = threading.Lock()
+
+
+def set_clock(clock: Callable[[], float]) -> None:
+    """Replace the clock used by :func:`current_millis`.
+
+    Parameters:
+      clock(Callable[[], float]): A zero-argument callable returning the
+        current UNIX time in seconds.
+    """
+    global _clock
+    with _clock_lock:
+        _clock = clock
+
+
+def reset_clock() -> None:
+    """Restore the default system wall clock."""
+    global _clock
+    with _clock_lock:
+        _clock = _system_clock
+
+
 def current_millis() -> int:
     """Returns the current UNIX time in milliseconds."""
-    return int(time() * 1000)
+    with _clock_lock:
+        clock = _clock
+    return int(clock() * 1000)
 
 
 def iter_queue(queue):
