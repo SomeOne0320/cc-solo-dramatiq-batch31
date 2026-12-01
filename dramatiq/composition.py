@@ -22,10 +22,21 @@ from uuid import uuid4
 
 from .broker import get_broker
 from .rate_limits import Barrier
-from .results import ResultMissing
+from .results import ResultError, ResultMissing
 
 if TYPE_CHECKING:
     from .message import Message
+
+
+def _remaining_timeout(deadline):
+    """Return the amount of time, in ms, left until the deadline.
+
+    A ``None`` deadline means there is no shared budget, so the backend's
+    default timeout is used instead.
+    """
+    if deadline is None:
+        return None
+    return max(0, int((deadline - time.monotonic()) * 1000))
 
 
 class pipeline:
@@ -148,34 +159,61 @@ class pipeline:
         backend = self.broker.get_results_backend()
         return last_message.get_result(backend=backend, block=block, timeout=timeout)
 
-    def get_results(self, *, block=False, timeout=None):
+    def get_results(self, *, block=False, timeout=None, return_exceptions=False):
         """Get the results of each job in the pipeline.
 
         Parameters:
           block(bool): Whether or not to block until a result is set.
           timeout(int): The maximum amount of time, in ms, to wait for
-            a result when block is True.  Defaults to 10 seconds.
+            results when block is True.  Defaults to 10 seconds.  The
+            whole read shares this budget: time spent waiting for an
+            earlier result is not waited again for later results.
+          return_exceptions(bool): When True, per-job result errors are
+            yielded at the corresponding position instead of being
+            raised, so a failed or not-yet-available job doesn't hide
+            the results of the jobs that follow it.  Result backends'
+            connection and configuration errors are still raised.
 
         Raises:
-          ResultMissing: When block is False and the result isn't set.
-          ResultTimeout: When waiting for a result times out.
+          ResultMissing: When block is False and the result isn't set
+            and return_exceptions is False.
+          ResultTimeout: When waiting for a result times out and
+            return_exceptions is False.
+          ResultFailure: When a job failed and return_exceptions is
+            False.
 
         Returns:
-          A result generator.
+          A result generator.  When return_exceptions is True, failed or
+          missing results appear in place as :class:`.ResultError`
+          instances.
         """
         deadline = None
         if timeout:
             deadline = time.monotonic() + timeout / 1000
 
         for message in self.messages:
-            if deadline:
-                timeout = max(0, int((deadline - time.monotonic()) * 1000))
+            remaining_timeout = _remaining_timeout(deadline)
 
-            if isinstance(message, (group, pipeline)):
-                yield message.get_result(block=block, timeout=timeout)
-
-            backend = self.broker.get_results_backend()
-            yield message.get_result(backend=backend, block=block, timeout=timeout)
+            if isinstance(message, (group, pipeline)):  # pragma: no cover
+                # Child pipelines are flattened in __init__, so a
+                # pipeline's messages are always plain Messages.  This
+                # branch is kept for symmetry with group.get_results.
+                try:
+                    yield message.get_result(block=block, timeout=remaining_timeout)
+                except ResultError as e:
+                    if return_exceptions:
+                        yield e
+                    else:
+                        raise
+            else:
+                backend = self.broker.get_results_backend()
+                try:
+                    yield message.get_result(backend=backend, block=block, timeout=remaining_timeout)
+                except ResultError as e:
+                    if return_exceptions:
+                        yield e
+                    else:
+                        raise
 
 
 class group:
@@ -327,37 +365,78 @@ class group:
 
         return self
 
-    def get_results(self, *, block=False, timeout=None):
+    def get_results(self, *, block=False, timeout=None, return_exceptions=False):
         """Get the results of each job in the group.
+
+        The declared order of the children and the shape of any nested
+        groups are preserved: every child contributes exactly one entry
+        in the generated sequence, and a nested group's results are
+        always yielded as a list.
 
         Parameters:
           block(bool): Whether or not to block until the results are stored.
           timeout(int): The maximum amount of time, in milliseconds,
             to wait for results when block is True.  Defaults to 10
-            seconds.
+            seconds.  The whole read, including nested groups and
+            pipelines, shares this budget.  Once the budget is used up,
+            results that are already available are still read without
+            waiting.
+          return_exceptions(bool): When True, per-job result errors are
+            yielded at the corresponding position instead of being
+            raised, so a failed or not-yet-available job doesn't hide
+            the results of the jobs that follow it.  Result backends'
+            connection and configuration errors are still raised.
 
         Raises:
-          ResultMissing: When block is False and the results aren't set.
-          ResultTimeout: When waiting for results times out.
+          ResultMissing: When block is False and the results aren't set
+            and return_exceptions is False.
+          ResultTimeout: When waiting for results times out and
+            return_exceptions is False.
+          ResultFailure: When a job failed and return_exceptions is
+            False.
 
         Returns:
-          A result generator.
+          A result generator.  When return_exceptions is True, failed or
+          missing results appear in place as :class:`.ResultError`
+          instances.
         """
         deadline = None
         if timeout:
             deadline = time.monotonic() + timeout / 1000
 
         for child in self.children:
-            if deadline:
-                timeout = max(0, int((deadline - time.monotonic()) * 1000))
+            remaining_timeout = _remaining_timeout(deadline)
 
             if isinstance(child, group):
-                yield list(child.get_results(block=block, timeout=timeout))
+                try:
+                    yield list(
+                        child.get_results(block=block, timeout=remaining_timeout, return_exceptions=return_exceptions)
+                    )
+                except ResultError as e:
+                    if return_exceptions:
+                        # Unreachable in practice: the nested read with
+                        # return_exceptions=True yields its errors as list
+                        # entries instead of raising them.
+                        yield e  # pragma: no cover
+                    else:
+                        raise
             elif isinstance(child, pipeline):
-                yield child.get_result(block=block, timeout=timeout)
+                try:
+                    yield child.get_result(block=block, timeout=remaining_timeout)
+                except ResultError as e:
+                    if return_exceptions:
+                        yield e
+                    else:
+                        raise
             else:
                 backend = self.broker.get_results_backend()
-                yield child.get_result(backend=backend, block=block, timeout=timeout)
+                try:
+                    yield child.get_result(backend=backend, block=block, timeout=remaining_timeout)
+                except ResultError as e:
+                    if return_exceptions:
+                        yield e
+                    else:
+                        raise
 
     def wait(self, *, timeout=None):
         """Block until all the jobs in the group have finished or

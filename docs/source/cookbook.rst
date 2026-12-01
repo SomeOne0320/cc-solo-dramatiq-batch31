@@ -87,6 +87,30 @@ Or you can iterate over the results::
 Results are returned in the same order that the messages were added to
 the group.
 
+By default, reading the results raises as soon as one of the jobs has
+failed or its result is not available yet, hiding any results that were
+already produced by the jobs that follow it.  Pass
+``return_exceptions=True`` to keep every entry instead: failed or
+not-yet-available jobs then appear in place as a
+:class:`~dramatiq.results.ResultError` (such as
+:class:`~dramatiq.results.ResultFailure`,
+:class:`~dramatiq.results.ResultMissing` or
+:class:`~dramatiq.results.ResultTimeout`) while successful jobs still
+return their values::
+
+  for res in g.get_results(block=True, timeout=5_000, return_exceptions=True):
+      if isinstance(res, dramatiq.results.ResultError):
+          # Handle the failed or missing job...
+          ...
+      else:
+          # Handle the successful result...
+          ...
+
+The whole read shares the given timeout and, once it has elapsed, jobs
+whose results are already stored are still read without waiting.
+Errors raised by the result backend itself (for example, connection
+errors) are never returned this way and are still raised.
+
 Pipelines
 ^^^^^^^^^
 

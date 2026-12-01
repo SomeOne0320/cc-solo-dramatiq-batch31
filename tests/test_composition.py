@@ -8,7 +8,14 @@ import pytest
 import dramatiq
 from dramatiq import group, middleware, pipeline
 from dramatiq.middleware import GroupCallbacks
-from dramatiq.results import Results, ResultTimeout
+from dramatiq.results import ResultFailure, ResultMissing, Results, ResultTimeout
+from dramatiq.results.backends import StubBackend
+
+
+def join_queue_allowing_failures(broker, worker, queue_name):
+    """Wait for a queue to drain without the join raising on dead letters."""
+    broker.join(queue_name, timeout=10_000, fail_fast=False)
+    worker.join()
 
 
 def test_messages_can_be_piped(stub_broker):
@@ -507,3 +514,255 @@ def test_groups_of_pipelines_can_have_completion_callbacks(stub_broker, stub_wor
 
     # And the callback should run after all the messages
     assert sorted(do_nothing_times)[-1] <= finalize_times[0]
+
+
+def test_group_results_can_return_exceptions_instead_of_raising(stub_broker, stub_worker, result_backend):
+    # Given a result backend
+    # And a broker with the results middleware
+    stub_broker.add_middleware(Results(backend=result_backend))
+
+    # And actors that succeed or fail and store their results
+    @dramatiq.actor(store_results=True)
+    def add(x, y):
+        return x + y
+
+    @dramatiq.actor(store_results=True, max_retries=0)
+    def fail():
+        raise RuntimeError("boom")
+
+    # When I build a group mixing a failing job, a job that never runs and successful jobs
+    g = group(
+        [
+            fail.message(),
+            add.message(1, 2),  # never enqueued, so its result stays missing
+            add.message(2, 3),
+            add.message(3, 4),
+        ]
+    )
+    for child in (g.children[0], *g.children[2:]):
+        stub_broker.enqueue(child)
+    join_queue_allowing_failures(stub_broker, stub_worker, fail.queue_name)
+
+    # And read the results without blocking, keeping per-job errors
+    results = list(g.get_results(return_exceptions=True))
+
+    # Then every position should be filled in declaration order
+    assert len(results) == len(g)
+
+    # And the first position should describe the failed job
+    assert isinstance(results[0], ResultFailure)
+    assert results[0].orig_exc_type == "RuntimeError"
+    assert results[0].orig_exc_msg == "boom"
+
+    # And the second position should report the missing result
+    assert isinstance(results[1], ResultMissing)
+
+    # And the completed jobs that follow the failures should still be readable
+    assert results[2:] == [5, 7]
+
+    # Whereas the default behaviour still raises on the first failure
+    with pytest.raises(ResultFailure):
+        list(g.get_results())
+
+
+def test_group_results_return_exceptions_preserves_nested_shape(stub_broker, stub_worker, result_backend):
+    # Given a result backend
+    # And a broker with the results middleware
+    stub_broker.add_middleware(Results(backend=result_backend))
+
+    @dramatiq.actor(store_results=True)
+    def add(x, y):
+        return x + y
+
+    @dramatiq.actor(store_results=True, max_retries=0)
+    def fail():
+        raise RuntimeError("boom")
+
+    # When I build nested groups mixing failures, missing and successful jobs
+    g = group(
+        [
+            group([fail.message(), add.message(1, 2)]),
+            group([add.message(2, 3)]),  # never enqueued, so its result stays missing
+            add.message(3, 4),
+        ]
+    )
+    for child in (g.children[0].children[0], g.children[0].children[1], g.children[2]):
+        stub_broker.enqueue(child)
+    join_queue_allowing_failures(stub_broker, stub_worker, fail.queue_name)
+
+    # And read the results, keeping per-job errors
+    results = list(g.get_results(return_exceptions=True))
+
+    # Then the nested shape and declaration order should be preserved
+    assert len(results) == 3
+    assert isinstance(results[0], list)
+    assert len(results[0]) == 2
+    assert isinstance(results[0][0], ResultFailure)
+    assert results[0][0].orig_exc_type == "RuntimeError"
+    assert results[0][1] == 3
+    assert isinstance(results[1], list)
+    assert len(results[1]) == 1
+    assert isinstance(results[1][0], ResultMissing)
+    assert results[2] == 7
+
+    # And the default behaviour still raises on the first nested failure
+    with pytest.raises(ResultFailure):
+        list(g.get_results())
+
+
+def test_group_results_return_exceptions_shares_one_wait_budget(stub_broker, stub_worker, result_backend):
+    # Given a result backend
+    # And a broker with the results middleware
+    stub_broker.add_middleware(Results(backend=result_backend))
+
+    @dramatiq.actor(store_results=True)
+    def slow():
+        time.sleep(0.4)
+        return "slow"
+
+    @dramatiq.actor(store_results=True)
+    def fast():
+        return "fast"
+
+    # When I run a group whose first job is slow but whose second job is already done
+    g = group([slow.message(), fast.message()])
+    g.run()
+
+    # And wait just for the fast job's result to be stored before reading the group
+    fast_message = g.children[1]
+    deadline = time.monotonic() + 5
+    while True:
+        try:
+            result_backend.get_result(fast_message)
+            break
+        except ResultMissing:
+            assert time.monotonic() < deadline
+            time.sleep(0.02)
+
+    # And read with a single, small budget while keeping per-job errors
+    start = time.monotonic()
+    results = list(g.get_results(block=True, timeout=200, return_exceptions=True))
+    elapsed = time.monotonic() - start
+
+    # Then the read should have spent roughly one timeout, not one per job
+    assert elapsed < 0.6
+
+    # And the first position should report the timeout
+    assert isinstance(results[0], ResultTimeout)
+
+    # And the already-completed job should still have been read without waiting,
+    # even though the shared budget was used up by the slow job
+    assert results[1] == "fast"
+
+    # Whereas the default behaviour raises the timeout instead of continuing
+    never_enqueued = group([slow.message()])
+    with pytest.raises(ResultTimeout):
+        list(never_enqueued.get_results(block=True, timeout=200))
+
+
+def test_pipeline_results_can_return_exceptions_instead_of_raising(stub_broker, stub_worker, result_backend):
+    # Given a result backend
+    # And a broker with the results middleware
+    stub_broker.add_middleware(Results(backend=result_backend))
+
+    @dramatiq.actor(store_results=True)
+    def add(x, y):
+        return x + y
+
+    @dramatiq.actor(store_results=True, max_retries=0)
+    def fail():
+        raise RuntimeError("boom")
+
+    # When I build a pipeline mixing a failing job, a never-enqueued job and a successful job
+    pipe = pipeline([fail.message(), add.message(1, 2), add.message(2, 3)])
+    stub_broker.enqueue(pipe.messages[0])
+    stub_broker.enqueue(pipe.messages[2])
+    join_queue_allowing_failures(stub_broker, stub_worker, fail.queue_name)
+
+    # And read the results, keeping per-job errors
+    results = list(pipe.get_results(return_exceptions=True))
+
+    # Then every position should be filled in pipeline order
+    assert len(results) == 3
+    assert isinstance(results[0], ResultFailure)
+    assert results[0].orig_exc_type == "RuntimeError"
+    assert isinstance(results[1], ResultMissing)
+    assert results[2] == 5
+
+    # Whereas the default behaviour still raises on the first failure
+    with pytest.raises(ResultFailure):
+        list(pipe.get_results())
+
+
+def test_group_of_pipelines_results_can_return_exceptions_instead_of_raising(stub_broker, stub_worker, result_backend):
+    # Given a result backend
+    # And a broker with the results middleware
+    stub_broker.add_middleware(Results(backend=result_backend))
+
+    @dramatiq.actor(store_results=True)
+    def add(x, y):
+        return x + y
+
+    @dramatiq.actor(store_results=True, max_retries=0)
+    def fail():
+        raise RuntimeError("boom")
+
+    # When I group pipelines whose last jobs fail, never run or succeed
+    g = group(
+        [
+            pipeline([fail.message()]),
+            pipeline([add.message(1, 2)]),  # never enqueued, so its result stays missing
+            pipeline([add.message(2, 3)]),
+        ]
+    )
+    stub_broker.enqueue(g.children[0].messages[0])
+    stub_broker.enqueue(g.children[2].messages[0])
+    join_queue_allowing_failures(stub_broker, stub_worker, fail.queue_name)
+
+    # And read the results, keeping per-job errors
+    results = list(g.get_results(return_exceptions=True))
+
+    # Then every pipeline should contribute one entry in group order
+    assert len(results) == 3
+    assert isinstance(results[0], ResultFailure)
+    assert results[0].orig_exc_type == "RuntimeError"
+    assert isinstance(results[1], ResultMissing)
+    assert results[2] == 5
+
+    # Whereas the default behaviour still raises on the first pipeline failure
+    with pytest.raises(ResultFailure):
+        list(g.get_results())
+
+
+def test_group_results_return_exceptions_does_not_swallow_backend_errors(stub_broker, result_backend):
+    # Given a result backend whose connection is broken
+    class BrokenBackend(StubBackend):
+        def get_result(self, message, *, block=False, timeout=None):
+            raise ConnectionError("the result backend is unreachable")
+
+    stub_broker.add_middleware(Results(backend=BrokenBackend()))
+
+    @dramatiq.actor(store_results=True)
+    def add(x, y):
+        return x + y
+
+    # When I read a group's results while keeping per-job result errors
+    g = group([add.message(1, 2), add.message(2, 3)])
+
+    # Then the backend's connection error should still be reported to the caller
+    with pytest.raises(ConnectionError):
+        list(g.get_results(return_exceptions=True))
+
+
+def test_group_results_without_backend_still_raises_with_return_exceptions(stub_broker):
+    # Given a broker without a results middleware
+    @dramatiq.actor
+    def add(x, y):
+        return x + y
+
+    # When I read a group's results while keeping per-job result errors
+    g = group([add.message(1, 2)])
+
+    # Then the missing backend configuration should still be reported
+    with pytest.raises(RuntimeError):
+        list(g.get_results(return_exceptions=True))
