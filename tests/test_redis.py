@@ -7,10 +7,12 @@ import pytest
 import redis
 
 import dramatiq
-from dramatiq import Message, MessageProxy, QueueJoinTimeout
+from dramatiq import Message, MessageProxy, QueueJoinTimeout, pipeline
 from dramatiq.brokers.redis import MAINTENANCE_SCALE, RedisBroker
 from dramatiq.common import current_millis, dq_name, xq_name
 from dramatiq.errors import BrokerConnectionError, ConnectionClosed
+from dramatiq.results import ResultFailure, Results
+from dramatiq.results.backends.redis import RedisBackend
 
 from .common import worker
 
@@ -507,3 +509,138 @@ def test_redis_join_race_condition(redis_broker):
 
     assert called
     assert size == [4, 4, 2, 2]
+
+
+def test_redis_pipeline_plain_positional_handoff(redis_broker, redis_worker):
+    # Given a Redis broker with the results middleware
+    redis_broker.add_middleware(Results(backend=RedisBackend()))
+
+    seen = {}
+
+    @dramatiq.actor(store_results=True)
+    def make_quote():
+        return {"price": 100}
+
+    @dramatiq.actor(store_results=True)
+    def sink(*args, **kwargs):
+        seen["args"] = args
+        seen["kwargs"] = kwargs
+        return None
+
+    # When a pipeline without a mapping runs end to end through Redis
+    pipe = pipeline([make_quote.message(), sink.message()])
+    pipe.run()
+    redis_broker.join(sink.queue_name)
+    redis_worker.join()
+
+    # Then the previous result is handed off as a positional argument
+    assert seen == {"args": ({"price": 100},), "kwargs": {}}
+
+
+def test_redis_pipeline_mapped_handoff_preserves_existing_kwargs(redis_broker, redis_worker):
+    # Given a Redis broker with the results middleware
+    redis_broker.add_middleware(Results(backend=RedisBackend()))
+
+    seen = {}
+
+    @dramatiq.actor(store_results=True)
+    def make_quote():
+        return {"price": 100, "currency": "USD", "extra": "dropped"}
+
+    @dramatiq.actor(store_results=True)
+    def settle(*, price, currency, tag):
+        seen["kwargs"] = {"price": price, "currency": currency, "tag": tag}
+        return seen["kwargs"]
+
+    # When a pipeline maps two fields onto keyword arguments while the
+    # receiving message already carries its own keyword argument
+    pipe = pipeline(
+        [
+            make_quote.message(),
+            settle.message_with_options(
+                kwargs={"tag": "vip"},
+                pipe_result_kwargs={"price": "price", "currency": "currency"},
+            ),
+        ]
+    )
+    pipe.run()
+    redis_broker.join(settle.queue_name)
+    redis_worker.join()
+
+    # Then the mapped values and the pre-existing kwargs are all present and
+    # the unmapped field is dropped
+    assert seen == {"kwargs": {"price": 100, "currency": "USD", "tag": "vip"}}
+    assert pipe.get_result(block=True, timeout=5000) == seen["kwargs"]
+
+
+def test_redis_pipeline_mapped_handoff_failure_is_observable(redis_broker, redis_worker):
+    # Given a Redis broker with the results middleware
+    redis_broker.add_middleware(Results(backend=RedisBackend()))
+
+    downstream_ran = False
+
+    @dramatiq.actor(store_results=True, max_retries=0)
+    def returns_scalar():
+        return 42
+
+    @dramatiq.actor(store_results=True, max_retries=0)
+    def settle(*, price):
+        nonlocal downstream_ran
+        downstream_ran = True
+        return price
+
+    # When the upstream result cannot satisfy the keyword mapping
+    pipe = pipeline(
+        [
+            returns_scalar.message(),
+            settle.message_with_options(pipe_result_kwargs={"price": "price"}),
+        ]
+    )
+    pipe.run()
+    redis_broker.join(returns_scalar.queue_name)
+    redis_worker.join()
+
+    # Then the downstream actor never runs
+    assert not downstream_ran
+
+    # And the handoff error is observable through the pipeline's result
+    with pytest.raises(ResultFailure) as exc_info:
+        pipe.get_result(block=True, timeout=5000)
+    assert exc_info.value.orig_exc_type == "PipeResultHandoffError"
+
+
+def test_redis_pipeline_mapped_handoff_uses_value_after_retries(redis_broker, redis_worker):
+    # Given a Redis broker with the results middleware
+    redis_broker.add_middleware(Results(backend=RedisBackend()))
+
+    attempts = []
+    seen = {}
+
+    # And an actor that fails on its first attempt then returns the mapping
+    @dramatiq.actor(store_results=True, max_retries=2, min_backoff=100, max_backoff=100)
+    def flaky_quote():
+        attempts.append(1)
+        if len(attempts) == 1:
+            raise RuntimeError("transient failure")
+        return {"price": 250}
+
+    @dramatiq.actor(store_results=True, max_retries=0)
+    def settle(*, price):
+        seen["price"] = price
+        return price
+
+    # When the pipeline's first step retries and then succeeds
+    pipe = pipeline(
+        [
+            flaky_quote.message(),
+            settle.message_with_options(pipe_result_kwargs={"price": "price"}),
+        ]
+    )
+    pipe.run()
+    redis_broker.join(settle.queue_name)
+    redis_worker.join()
+
+    # Then the mapping only ever uses the final successful value
+    assert len(attempts) == 2
+    assert seen == {"price": 250}
+    assert pipe.get_result(block=True, timeout=5000) == 250

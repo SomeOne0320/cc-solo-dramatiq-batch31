@@ -17,15 +17,79 @@
 from __future__ import annotations
 
 import time
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Iterable
 from uuid import uuid4
 
 from .broker import get_broker
+from .errors import InvalidPipeResultKwargs
 from .rate_limits import Barrier
 from .results import ResultMissing
 
 if TYPE_CHECKING:
     from .message import Message
+
+
+def _validate_pipe_result_kwargs(broker, message: "Message", *, is_first: bool) -> None:
+    """Validate a message's ``pipe_result_kwargs`` configuration.
+
+    The option maps the receiving message's keyword argument names to
+    fields of the previous message's result.  Conflicts that can be
+    determined while the pipeline is being built raise
+    :class:`InvalidPipeResultKwargs` so that misconfigured pipelines
+    fail before they are ever run.
+    """
+    pipe_result_kwargs = message.options.get("pipe_result_kwargs")
+    if pipe_result_kwargs is None:
+        return
+
+    if is_first:
+        raise InvalidPipeResultKwargs(
+            "Message %r is the first message in a pipeline but has `pipe_result_kwargs` "
+            "configured. There is no previous result to map fields from, so the option "
+            "can only be set on a receiving (non-first) message." % str(message)
+        )
+
+    if not isinstance(pipe_result_kwargs, Mapping) or not pipe_result_kwargs:
+        raise InvalidPipeResultKwargs(
+            "`pipe_result_kwargs` on message %r must be a non-empty mapping of target "
+            "keyword argument names to previous-result field names." % str(message)
+        )
+
+    non_string = [
+        name for name in (*pipe_result_kwargs.keys(), *pipe_result_kwargs.values()) if not isinstance(name, str)
+    ]
+    if non_string:
+        raise InvalidPipeResultKwargs(
+            "`pipe_result_kwargs` on message %r must only contain string keyword and "
+            "field names, got %r." % (str(message), non_string)
+        )
+
+    if message.options.get("pipe_ignore"):
+        raise InvalidPipeResultKwargs(
+            "Message %r has both `pipe_ignore=True` and `pipe_result_kwargs` configured. "
+            "The previous result can't be ignored and mapped at the same time." % str(message)
+        )
+
+    try:
+        actor = broker.get_actor(message.actor_name)
+    except Exception:
+        actor = None
+    if actor is not None and actor.options.get("pipe_ignore"):
+        raise InvalidPipeResultKwargs(
+            "Message %r targets actor %r with `pipe_ignore=True` while also configuring "
+            "`pipe_result_kwargs`. The previous result can't be ignored and mapped at the "
+            "same time." % (str(message), actor.actor_name)
+        )
+
+    overlapping = set(pipe_result_kwargs) & set(message.kwargs)
+    if overlapping:
+        raise InvalidPipeResultKwargs(
+            "`pipe_result_kwargs` on message %r maps target keyword(s) %s that are "
+            "already passed explicitly on the message. Remove the duplicate keyword "
+            "argument or change the mapping so the message doesn't receive the same "
+            "value twice." % (str(message), ", ".join(sorted(overlapping)))
+        )
 
 
 class pipeline:
@@ -52,6 +116,11 @@ class pipeline:
                 messages.extend(message.copy() for message in child.messages)
             else:
                 messages.append(child.copy())
+
+        for index, message in enumerate(messages):
+            # Validation runs on every message so that invalid
+            # configurations are rejected before the pipeline is run.
+            _validate_pipe_result_kwargs(self.broker, message, is_first=index == 0)
 
         for message, next_message in zip(messages, messages[1:]):
             message.options["pipe_target"] = next_message.asdict()

@@ -8,6 +8,23 @@ All notable changes to this project will be documented in this file.
 `Unreleased`_
 -------------
 
+Added
+^^^^^
+
+* Added the ``pipe_result_kwargs`` pipeline option.  It lets a
+  receiving pipeline message map its keyword argument names onto
+  fields of the previous actor's result instead of receiving the whole
+  result as a positional argument.  Keyword arguments the message
+  already carries are preserved and the whole result is no longer
+  appended when the option is set.  Build-time configuration conflicts
+  (a mapping on the first message, an empty or non-mapping value, a
+  mapping combined with ``pipe_ignore``, or one that overwrites an
+  existing keyword) raise ``InvalidPipeResultKwargs`` up front, while a
+  result that is not a mapping or is missing a required field raises
+  ``PipeResultHandoffError`` at runtime without calling the downstream
+  actor; when results are stored the handoff failure can be read back
+  through the pipeline's result.
+
 Fixed
 ^^^^^
 

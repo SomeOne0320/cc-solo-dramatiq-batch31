@@ -74,6 +74,29 @@ class RateLimitExceeded(DramatiqError):
     """Raised when a rate limit has been exceeded."""
 
 
+class PipeResultKwargsError(DramatiqError):
+    """Base class for errors related to the ``pipe_result_kwargs``
+    pipeline option.
+    """
+
+
+class InvalidPipeResultKwargs(PipeResultKwargsError):
+    """Raised when a pipeline is being built with an invalid
+    ``pipe_result_kwargs`` configuration.  This covers conflicts that
+    can be determined up front, before the pipeline is ever run.
+    """
+
+
+class PipeResultHandoffError(PipeResultKwargsError):
+    """Raised when a previous pipeline step succeeds but its result
+    can't be mapped onto the next message's keyword arguments.
+
+    This happens when the result isn't a mapping or is missing one of
+    the fields required by the next message's ``pipe_result_kwargs``
+    configuration.  The downstream actor is never called.
+    """
+
+
 class Retry(DramatiqError):
     """Actors may raise this error when they should be retried.  This
     behaves just like any other exception from the perspective of the

@@ -31,6 +31,9 @@ from .errors import (
     ConnectionFailed,
     DecodeError,
     DramatiqError,
+    InvalidPipeResultKwargs,
+    PipeResultHandoffError,
+    PipeResultKwargsError,
     QueueJoinTimeout,
     QueueNotFound,
     RateLimitExceeded,
@@ -72,6 +75,9 @@ __all__ = [
     "ConnectionFailed",
     "RateLimitExceeded",
     "Retry",
+    "PipeResultKwargsError",
+    "InvalidPipeResultKwargs",
+    "PipeResultHandoffError",
     # Logging
     "get_logger",
     # Messages

@@ -138,6 +138,49 @@ you can call |pipeline_get_result|::
 
   pipe.get_result(block=True, timeout=5_000)
 
+Sometimes an actor returns a structured result (for example, a dict)
+but the next actor only needs a couple of its fields, possibly under
+different keyword names.  Instead of appending the whole result as a
+positional argument, set the ``pipe_result_kwargs`` option on the
+receiving message.  It maps each of the message's keyword argument
+names to a field of the previous result::
+
+  @dramatiq.actor
+  def make_quote():
+      return {"price": 100, "currency": "USD", "reference": "Q-1"}
+
+
+  @dramatiq.actor
+  def settle(*, amount, currency):
+      ...
+
+
+  pipe = pipeline([
+      make_quote.message(),
+      settle.message_with_options(pipe_result_kwargs={
+          "amount": "price",
+          "currency": "currency",
+      }),
+  ])
+
+Here ``settle`` is called as ``settle(amount=100, currency="USD")``.
+Only the mapped fields are passed along -- the whole result is *not*
+appended as a positional argument and unmapped fields such as
+``reference`` are dropped -- while any keyword arguments the receiving
+message already carries are preserved.  The option only affects that
+single handoff; pipeline steps without it keep passing the previous
+result positionally.
+
+The configuration is validated when the pipeline is built, so a
+mapping on the first message, an empty mapping, a mapping combined
+with ``pipe_ignore=True`` or one that overwrites a keyword argument
+already present on the message raises an error before the pipeline is
+ever run.  At runtime, if the previous result is not a mapping or is
+missing a required field, the downstream actor is not called.  When
+the receiving actor stores results, that handoff failure is stored as
+an exception and can be observed through the pipeline's result
+reading.
+
 To get the intermediate results of each step in the pipeline, you can
 call |pipeline_get_results|::
 
