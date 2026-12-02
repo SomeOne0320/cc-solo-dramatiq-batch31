@@ -396,6 +396,9 @@ class MessageProxy:
         options: dict[str, Any]
         message_id: str
         message_timestamp: int
+        # Set by the MessageContext middleware while a message is being
+        # processed, alongside the current-message context binding.
+        _message_context_token: Any
 
     def __init__(self, message: Message) -> None:
         self.failed = False

@@ -129,6 +129,17 @@ class Actor(Generic[P, R]):
             elif not isinstance(callback, (type(None), str)):
                 raise TypeError(name + " value must be an Actor")
 
+        # Capture the ambient message context (if any) at build time so
+        # the resulting message owns an independent copy of it and so
+        # that messages composed into pipelines carry the context as
+        # well.
+        from .message_context import MESSAGE_CONTEXT_OPTION, _get_ambient_message_context
+
+        if MESSAGE_CONTEXT_OPTION not in options:
+            context = _get_ambient_message_context()
+            if context:
+                options[MESSAGE_CONTEXT_OPTION] = context
+
         return Message(
             queue_name=self.queue_name,
             actor_name=self.actor_name,

@@ -13,6 +13,9 @@ Functions
 .. autofunction:: set_broker
 .. autofunction:: get_encoder
 .. autofunction:: set_encoder
+.. autofunction:: get_message_context
+.. autofunction:: message_context
+.. autoclass:: MessageContextError
 
 
 Actors & Messages
@@ -94,6 +97,7 @@ The following middleware classes are all enabled by default, with their default 
 
 .. autoclass:: dramatiq.middleware.AgeLimit
 .. autoclass:: dramatiq.middleware.Callbacks
+.. autoclass:: dramatiq.middleware.MessageContext
 .. autoclass:: dramatiq.middleware.Pipelines
 .. autoclass:: dramatiq.middleware.Retries
 .. autoclass:: dramatiq.middleware.ShutdownNotifications

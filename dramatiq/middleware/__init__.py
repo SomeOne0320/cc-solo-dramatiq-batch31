@@ -22,6 +22,7 @@ from .asyncio import AsyncIO
 from .callbacks import Callbacks
 from .current_message import CurrentMessage
 from .group_callbacks import GroupCallbacks
+from .message_context import MessageContext
 from .middleware import Middleware, MiddlewareError, SkipMessage
 from .pipelines import Pipelines
 from .retries import Retries
@@ -43,6 +44,7 @@ __all__ = [
     "Callbacks",
     "CurrentMessage",
     "GroupCallbacks",
+    "MessageContext",
     "Pipelines",
     "Retries",
     "Shutdown",
@@ -54,6 +56,7 @@ __all__ = [
 
 #: The list of middleware that are enabled by default.
 default_middleware = [
+    MessageContext,
     AgeLimit,
     TimeLimit,
     ShutdownNotifications,

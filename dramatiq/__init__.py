@@ -39,6 +39,7 @@ from .errors import (
 from .generic import GenericActor
 from .logging import get_logger
 from .message import Message, get_encoder, set_encoder
+from .message_context import MessageContextError, get_message_context, message_context
 from .middleware import Middleware
 from .worker import ConsumerThread, Worker, WorkerThread
 
@@ -72,12 +73,15 @@ __all__ = [
     "ConnectionFailed",
     "RateLimitExceeded",
     "Retry",
+    "MessageContextError",
     # Logging
     "get_logger",
     # Messages
     "Message",
     "get_encoder",
     "set_encoder",
+    "get_message_context",
+    "message_context",
     # Middlware
     "Middleware",
     # Workers

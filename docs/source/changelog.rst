@@ -8,6 +8,21 @@ All notable changes to this project will be documented in this file.
 `Unreleased`_
 -------------
 
+Added
+^^^^^
+
+* Added ``dramatiq.message_context`` and
+  ``dramatiq.get_message_context`` together with the default
+  ``MessageContext`` middleware.  Producers can now attach an explicit,
+  encodable mapping of context values to the messages they send
+  without changing actor parameters.  The values are captured at send
+  time, support nested scopes with per-key overrides, are inherited by
+  retries, pipeline downstream messages and messages dispatched from
+  actors, and are available to both synchronous and asynchronous
+  actors without leaking across worker threads or event-loop tasks.
+  Non-encodable values raise ``MessageContextError`` before the message
+  is published.
+
 Fixed
 ^^^^^
 

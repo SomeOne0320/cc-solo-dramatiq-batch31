@@ -43,6 +43,7 @@ class Pipelines(Middleware):
         # happen at runtime in order to avoid a cyclic dependency
         # from broker -> pipelines -> messages -> broker.
         from ..message import Message
+        from ..message_context import MESSAGE_CONTEXT_OPTION
 
         if exception is not None or message.failed:
             return
@@ -51,6 +52,13 @@ class Pipelines(Middleware):
         message_data = message.options.get("pipe_target")
         if message_data is not None:
             next_message = Message(**message_data)
+            # Messages composed through Actor.message_with_options
+            # already carry their own context.  Messages built by hand
+            # inherit the current message's context instead.
+            if MESSAGE_CONTEXT_OPTION not in next_message.options:
+                context = message.options.get(MESSAGE_CONTEXT_OPTION)
+                if context:
+                    next_message.options[MESSAGE_CONTEXT_OPTION] = context
             pipe_ignore = next_message.options.get("pipe_ignore") or actor.options.get("pipe_ignore")
             if not pipe_ignore:
                 next_message = next_message.copy(args=next_message.args + (result,))

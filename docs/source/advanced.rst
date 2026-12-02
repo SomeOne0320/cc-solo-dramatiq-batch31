@@ -249,6 +249,64 @@ by calling |get_current_message| on the |CurrentMessage| class::
       print(CurrentMessage.get_current_message())
 
 
+Passing Context With Messages
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+Sometimes a piece of metadata, such as a run label or a report version,
+is known by the code that enqueues a message but is not really part of
+the actor's business parameters.  Passing it through every actor's
+arguments is noisy and copying the whole process context into each
+message is neither explicit nor safe across threads.
+
+Dramatiq provides the |message_context| context manager for exactly
+this purpose.  Any messages sent inside a ``with`` block carry the
+explicitly given values, and actors read them back with
+|get_message_context|::
+
+  import dramatiq
+  from dramatiq import get_message_context, message_context
+
+  @dramatiq.actor
+  def generate_report():
+      context = get_message_context()
+      run_label = context["run_label"]
+      report_version = context["report_version"]
+      ...
+
+  with message_context(run_label="nightly", report_version=42):
+      generate_report.send()
+
+The context is captured and encoded **when the message is sent**.  The
+message keeps its own independent copy, so mutating the original values
+afterwards, or running other code on a different thread, never changes
+a message that has already been enqueued.  Only the keys you give
+explicitly are attached and every value must be encodable by the
+configured message :class:`Encoder<dramatiq.Encoder>`; non-encodable
+values raise |MessageContextError| before anything is published.
+
+Nested blocks override individual keys for their scope and restore the
+previous scope on exit::
+
+  with message_context(run_label="nightly"):
+      actor.send()                       # run_label="nightly"
+      with message_context(run_label="adhoc"):
+          other_actor.send()             # run_label="adhoc"
+      actor.send()                       # run_label="nightly"
+
+When no context has been set, |get_message_context| returns an empty
+mapping.  Because the context is carried in the message itself, it
+works transparently with retries and pipelines: retried messages and
+pipeline downstream messages inherit the original context.  Messages an
+actor dispatches explicitly inherit its context as well, while
+independent messages sent to the same actor always keep their own.
+
+This works for both synchronous and asynchronous actors.  Async actors
+run on a shared event loop, but each message gets its own copied
+context, so tasks that interleave never see each other's values.  The
+|MessageContext| middleware that wires this together is enabled by
+default.
+
+
 Enqueueing Messages from Other Languages
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 

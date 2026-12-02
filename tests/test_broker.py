@@ -37,8 +37,11 @@ def test_broker_middleware_can_be_added_before_other_middleware(stub_broker):
     # If I add it before the AgeLimit middleware
     stub_broker.add_middleware(empty_middleware, before=AgeLimit)
 
-    # I expect it to be the first middleware
-    assert stub_broker.middleware[0] == empty_middleware
+    # I expect it to sit immediately before the AgeLimit middleware
+    age_limit_index = next(
+        index for index, middleware in enumerate(stub_broker.middleware) if isinstance(middleware, AgeLimit)
+    )
+    assert stub_broker.middleware[age_limit_index - 1] == empty_middleware
 
 
 @skip_on_windows
@@ -51,8 +54,11 @@ def test_broker_middleware_can_be_added_after_other_middleware(stub_broker):
     # If I add it after the AgeLimit middleware
     stub_broker.add_middleware(empty_middleware, after=AgeLimit)
 
-    # I expect it to be the second middleware
-    assert stub_broker.middleware[1] == empty_middleware
+    # I expect it to sit immediately after the AgeLimit middleware
+    age_limit_index = next(
+        index for index, middleware in enumerate(stub_broker.middleware) if isinstance(middleware, AgeLimit)
+    )
+    assert stub_broker.middleware[age_limit_index + 1] == empty_middleware
 
 
 def test_broker_middleware_can_fail_to_be_added_before_or_after_missing_middleware(stub_broker):
